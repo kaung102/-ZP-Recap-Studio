@@ -171,7 +171,16 @@ async def process(background_tasks:BackgroundTasks,video:UploadFile=File(...),na
 def status(job_id:str):
     with LOCK: item=JOBS.get(job_id)
     if not item: raise HTTPException(404,"Job not found")
-    return item
+    return {k:v for k,v in item.items() if not k.startswith("_")}
+
+@app.post("/finish")
+def finish(background_tasks:BackgroundTasks,job_id:str=Form(...),script:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),gemini_api_key:str=Form(...)):
+    with LOCK: item=JOBS.get(job_id)
+    if not item or item.get("status")!="script_ready": raise HTTPException(409,"Script job is not ready")
+    if voice not in {"my-MM-ThihaNeural","my-MM-NilarNeural"}: raise HTTPException(400,"Unsupported Burmese voice")
+    if not script.strip(): raise HTTPException(400,"Narration script is empty")
+    background_tasks.add_task(finish_job,job_id,script.strip(),voice,gemini_api_key.strip())
+    return {"job_id":job_id,"status":"queued"}
 
 @app.get("/download/{job_id}")
 def download(job_id:str):
@@ -203,17 +212,58 @@ def assemblyai_transcribe(audio_path, api_key):
         if data.get("status")=="error": raise RuntimeError("AssemblyAI: "+str(data.get("error") or "transcription failed"))
     raise RuntimeError("AssemblyAI transcription အချိန်ကျော်သွားပါသည်")
 
+def _text_chunks(text, limit=9000):
+    chunks=[]; current=""
+    for sentence in re.split(r"(?<=[。！？!?；;])", text):
+        if len(current)+len(sentence)>limit and current:
+            chunks.append(current); current=sentence
+        else: current+=sentence
+    if current.strip(): chunks.append(current)
+    return chunks or [text]
+
 def rewrite_burmese_recap(chinese_text, api_key):
-    prompt="""သင်သည် professional movie recap script writer ဖြစ်သည်။ တရုတ် transcript ကို မြန်မာစကားပြောသဘာဝကျသော တတိယပုဂ္ဂိုလ် ဇာတ်ကြောင်းပြောသံအဖြစ် ပြန်ရေးပါ။ ဇာတ်လမ်းဖြစ်စဉ်၊ အကြောင်းရင်း၊ ဇာတ်ကောင်ဆက်နွယ်မှုနှင့် အစဉ်လိုက်ကို မပြောင်းပါနှင့်။ မူရင်းတွင်မပါသော အဖြစ်အပျက် မတီထွင်ပါနှင့်၊ အရေးကြီးသည့်အချက် မချန်ပါနှင့်။ dialogue role-play မလုပ်ပါနှင့်။ စာအုပ်ဆန်သော မြန်မာစာမဟုတ်ဘဲ လူပြောသလို သဘာဝကျစွာရေးပါ။ Hook ဖြင့်စပြီး တင်းမာမှုကို တဖြည်းဖြည်းတည်ဆောက်ပါ။ မရှင်းလင်းသည့်အချက်ကို ခန့်မှန်းမဖြည့်ပါနှင့်။ မြန်မာ narration သာပြန်ပါ။\n\nတရုတ် transcript:\n"""+chinese_text
     endpoint=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    payload={"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0.25,"maxOutputTokens":8192}}
-    r=requests.post(endpoint,headers={"Content-Type":"application/json","x-goog-api-key":api_key},json=payload,timeout=240)
-    if r.status_code!=200: raise RuntimeError(f"Gemini rewrite {r.status_code}: {r.text[:500]}")
-    result="".join(p.get("text","") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
-    if not result: raise RuntimeError("Gemini မှ မြန်မာဇာတ်ကြောင်းစာသား မရပါ")
-    return result
+    chunks=_text_chunks(chinese_text)
+    outputs=[]; context=""
+    for idx, chunk in enumerate(chunks):
+        prompt=f"""သင်သည် professional movie recap script writer ဖြစ်သည်။ တရုတ် transcript အပိုင်း {idx+1}/{len(chunks)} ကို မြန်မာစကားပြောသဘာဝကျသော တတိယပုဂ္ဂိုလ် ဇာတ်ကြောင်းပြောသံအဖြစ် ပြန်ရေးပါ။ ဇာတ်လမ်းဖြစ်စဉ်၊ အကြောင်းရင်း၊ ဇာတ်ကောင်ဆက်နွယ်မှုနှင့် အစဉ်လိုက်ကို မပြောင်းပါနှင့်။ မူရင်းတွင်မပါသော အဖြစ်အပျက် မတီထွင်ပါနှင့်၊ အရေးကြီးသည့်အချက် မချန်ပါနှင့်။ dialogue role-play မလုပ်ပါနှင့်။ စာအုပ်ဆန်သော မြန်မာစာမဟုတ်ဘဲ လူပြောသလို သဘာဝကျစွာရေးပါ။ ပထမအပိုင်းတွင်သာ hook စပါ။ အပိုင်းများကြား ဆက်စပ်မှုမပြတ်စေရန် ယခင်အပိုင်းအကျဉ်းကို အသုံးပြုပါ။ မရှင်းလင်းသည့်အချက်ကို ခန့်မှန်းမဖြည့်ပါနှင့်။ မြန်မာ narration သာပြန်ပါ။
+ယခင်အပိုင်းအကျဉ်း (မရှိလျှင် ဗလာ): {context[-1200:]}
+ယခုအပိုင်းတရုတ် transcript:
+{chunk}"""
+        payload={"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0.2,"maxOutputTokens":8192}}
+        r=requests.post(endpoint,headers={"Content-Type":"application/json","x-goog-api-key":api_key},json=payload,timeout=300)
+        if r.status_code!=200: raise RuntimeError(f"Gemini rewrite {r.status_code}: {r.text[:500]}")
+        result="".join(p.get("text","") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
+        if not result: raise RuntimeError("Gemini မှ မြန်မာဇာတ်ကြောင်းစာသား မရပါ")
+        outputs.append(result)
+        context=(context+"\n"+result)[-1200:]
+    return "\n\n".join(outputs)
+
+def _split_burmese(text, limit=1800):
+    chunks=[]; current=""
+    for sentence in re.split(r"(?<=[။!?])", text):
+        if len(current)+len(sentence)>limit and current:
+            chunks.append(current); current=sentence
+        else: current+=sentence
+    if current.strip(): chunks.append(current)
+    return chunks or [text]
+
+def synthesize_edge_tts(text, voice, output_path):
+    import asyncio, edge_tts
+    async def make():
+        pieces=[]
+        for i, chunk in enumerate(_split_burmese(text)):
+            part=output_path.parent/f"tts_{i:04d}.mp3"
+            await edge_tts.Communicate(chunk, voice).save(str(part))
+            if not part.exists() or part.stat().st_size<100: raise RuntimeError("TTS audio မရရှိပါ")
+            pieces.append(part)
+        listing=output_path.parent/"tts_concat.txt"
+        listing.write_text("".join(f"file '{p.name}'\\n" for p in pieces),encoding="utf-8")
+        run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(listing),"-c","copy",str(output_path)],timeout=1800)
+    asyncio.run(make())
 
 def prepare_job(job_id, video_path, work, assembly_key, gemini_key):
+    failed=False
     try:
         with LOCK: JOBS[job_id]={"status":"extracting","progress":10,"message":"ဗီဒီယိုမှ တရုတ်အသံကို ထုတ်ယူနေသည်"}
         audio=work/"source_audio.mp3"
@@ -223,10 +273,26 @@ def prepare_job(job_id, video_path, work, assembly_key, gemini_key):
         with LOCK: JOBS[job_id]={"status":"rewriting","progress":65,"message":"Gemini က မြန်မာဇာတ်ကြောင်းရေးနေသည်"}
         script=rewrite_burmese_recap(transcript,gemini_key)
         (OUT/f"{job_id}.txt").write_text(script,encoding="utf-8")
-        with LOCK: JOBS[job_id]={"status":"script_ready","progress":100,"message":"မြန်မာဇာတ်ကြောင်းစာသား ပြီးပါပြီ","script":script,"transcript":transcript}
+        with LOCK:
+            JOBS[job_id]={"status":"script_ready","progress":100,"message":"မြန်မာဇာတ်ကြောင်းစာသား ပြီးပါပြီ","script":script,"transcript":transcript,"_video_path":str(video_path),"_work_dir":str(work)}
     except Exception as e:
+        failed=True
         with LOCK: JOBS[job_id]={"status":"failed","progress":0,"message":str(e)[-1000:]}
-    finally: shutil.rmtree(work,ignore_errors=True)
+    finally:
+        if failed: shutil.rmtree(work,ignore_errors=True)
+
+def finish_job(job_id, script, voice, gemini_key):
+    with LOCK: job=JOBS.get(job_id)
+    if not job: return
+    work=Path(job["_work_dir"]); video=Path(job["_video_path"]); audio=work/"burmese_narration.mp3"
+    try:
+        with LOCK: JOBS[job_id].update({"status":"voice","progress":5,"message":"မြန်မာအသံထုတ်လုပ်နေသည်"})
+        synthesize_edge_tts(script,voice,audio)
+        (OUT/f"{job_id}.txt").write_text(script,encoding="utf-8")
+        process_job(job_id,video,audio,work,gemini_key)
+    except Exception as e:
+        with LOCK: JOBS[job_id]={"status":"failed","progress":0,"message":str(e)[-1200:]}
+        shutil.rmtree(work,ignore_errors=True)
 
 @app.post("/prepare")
 async def prepare(background_tasks:BackgroundTasks,video:UploadFile=File(...),assemblyai_api_key:str=Form(...),gemini_api_key:str=Form(...)):
@@ -240,6 +306,9 @@ async def prepare(background_tasks:BackgroundTasks,video:UploadFile=File(...),as
             while chunk:=await video.read(1024*1024): f.write(chunk)
     except Exception:
         shutil.rmtree(work,ignore_errors=True); raise
+    for old in list(OUT.glob("*.mp4"))+list(OUT.glob("*.txt")):
+        try: old.unlink()
+        except OSError: pass
     job_id=uuid.uuid4().hex
     with LOCK: JOBS[job_id]={"status":"queued","progress":2,"message":"ဗီဒီယို လက်ခံပြီးပါပြီ"}
     background_tasks.add_task(prepare_job,job_id,v,work,assemblyai_api_key.strip(),gemini_api_key.strip())
