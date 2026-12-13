@@ -1,106 +1,156 @@
-import os, re, shutil, subprocess, tempfile, uuid
+import os, re, shutil, subprocess, tempfile, uuid, base64, json, time
 from pathlib import Path
 from threading import Lock
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form
 from fastapi.responses import FileResponse
+import requests
+from PIL import Image, ImageDraw, ImageFont
 
-app = FastAPI(title="ZP Recap Studio Engine", version="1.1.0")
+app = FastAPI(title="ZP Recap Studio Engine", version="2.0.0")
 ROOT = Path("/tmp/zp-recap")
 INBOX, OUT = ROOT / "inbox", ROOT / "out"
 for p in (INBOX, OUT): p.mkdir(parents=True, exist_ok=True)
 JOBS = {}
 LOCK = Lock()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 def run(cmd, timeout=7200):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-    if p.returncode:
-        raise RuntimeError((p.stderr or p.stdout)[-4000:])
+    if p.returncode: raise RuntimeError((p.stderr or p.stdout)[-4000:])
     return p
 
 def duration(path):
-    p = run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)])
+    p=run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)])
     return float(p.stdout.strip())
 
 def scene_cuts(path):
-    p = subprocess.run(["ffmpeg","-hide_banner","-i",str(path),"-vf","select='gt(scene,0.32)',showinfo","-an","-f","null","-"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=1800)
-    vals = [0.0] + [float(x) for x in re.findall(r"pts_time:([0-9.]+)",p.stderr)]
-    return sorted(set(round(x,3) for x in vals if x >= 0))
+    p=subprocess.run(["ffmpeg","-hide_banner","-i",str(path),"-vf","select='gt(scene,0.32)',showinfo","-an","-f","null","-"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=1800)
+    vals=[0.0]+[float(x) for x in re.findall(r"pts_time:([0-9.]+)",p.stderr)]
+    return sorted(set(round(x,3) for x in vals if x>=0))
 
-def speech_boundaries(path, total):
-    p = subprocess.run(["ffmpeg","-hide_banner","-i",str(path),"-af","silencedetect=noise=-32dB:d=0.45","-f","null","-"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=1800)
-    starts = [float(x) for x in re.findall(r"silence_start: ([0-9.]+)",p.stderr)]
-    ends = [float(x) for x in re.findall(r"silence_end: ([0-9.]+)",p.stderr)]
-    pauses = []
-    for s,e in zip(starts,ends):
-        if e-s >= 0.45:
-            pauses.append((s+e)/2)
-    points = [0.0] + [x for x in pauses if 0.25 < x < total-0.25] + [total]
-    points = sorted(set(round(x,3) for x in points))
-    # Avoid an excessive number of tiny chunks.
-    if len(points) > 31:
-        stride = (len(points)-1)/30
-        points = [points[round(i*stride)] for i in range(31)]
+def speech_boundaries(path,total):
+    p=subprocess.run(["ffmpeg","-hide_banner","-i",str(path),"-af","silencedetect=noise=-32dB:d=0.45","-f","null","-"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=1800)
+    starts=[float(x) for x in re.findall(r"silence_start: ([0-9.]+)",p.stderr)]
+    ends=[float(x) for x in re.findall(r"silence_end: ([0-9.]+)",p.stderr)]
+    pauses=[(s+e)/2 for s,e in zip(starts,ends) if e-s>=0.45]
+    points=sorted(set(round(x,3) for x in ([0.0]+[x for x in pauses if 0.25<x<total-0.25]+[total])))
+    if len(points)>21:
+        stride=(len(points)-1)/20
+        points=[points[round(i*stride)] for i in range(21)]
     return points
 
-def fit_to_scenes(audio, video, out, vd, ad):
-    cuts = scene_cuts(video)
-    bounds = speech_boundaries(audio, ad)
-    n = len(bounds)-1
-    mapped = [0.0]
-    for i in range(1,n):
-        ideal = vd * (bounds[i]/ad)
-        candidates = [c for c in cuts if c > mapped[-1]+0.35 and c < vd-0.35]
-        snap = min(candidates,key=lambda c:abs(c-ideal)) if candidates else ideal
-        if abs(snap-ideal) > 2.5: snap = ideal
-        snap = max(mapped[-1]+0.25,min(vd-0.25,snap))
-        mapped.append(snap)
-    mapped.append(vd)
-    graph=[]
-    labels=[]
-    for i in range(n):
-        src_d = bounds[i+1]-bounds[i]
-        dst_d = mapped[i+1]-mapped[i]
-        rate = max(0.75,min(1.35,src_d/max(dst_d,0.1)))
-        label=f"a{i}"
-        graph.append(f"[1:a]atrim=start={bounds[i]:.3f}:end={bounds[i+1]:.3f},asetpts=PTS-STARTPTS,atempo={rate:.5f},apad,atrim=duration={dst_d:.3f},adelay={int(mapped[i]*1000)}|{int(mapped[i]*1000)}[{label}]")
-        labels.append(f"[{label}]")
-    graph.append("".join(labels)+f"amix=inputs={n}:duration=longest:dropout_transition=0,atrim=duration={vd:.3f}[aout]")
-    run(["ffmpeg","-y","-i",str(video),"-i",str(audio),"-filter_complex",";".join(graph),
-         "-map","0:v:0","-map","[aout]","-vf","scale='min(1920,iw)':-2",
-         "-c:v","libx264","-preset","veryfast","-crf","24","-c:a","aac","-b:a","160k",
-         "-movflags","+faststart","-t",f"{vd:.3f}",str(out)],timeout=7200)
-    return {"scene_cuts":len(cuts),"speech_segments":n,"scene_times":cuts[:300],
-            "video_seconds":round(vd,2),"narration_seconds":round(ad,2),
-            "note":"Speech pauses are aligned to nearby scene cuts in sequence. This is timing-based matching, not AI understanding of each sentence's visual meaning."}
+def extract_candidates(video,cuts,work,vd):
+    # Limit candidates to a manageable but representative set across the full film.
+    times=cuts
+    if len(times)>24:
+        times=[times[round(i*(len(times)-1)/23)] for i in range(24)]
+    frames=[]
+    for i,t in enumerate(times):
+        ts=min(max(t+0.35,0),max(0,vd-0.05))
+        fp=work/f"scene_{i:02d}.jpg"
+        p=subprocess.run(["ffmpeg","-y","-ss",str(ts),"-i",str(video),"-frames:v","1","-vf","scale=384:-2","-q:v","6",str(fp)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=90)
+        if p.returncode==0 and fp.exists() and fp.stat().st_size:
+            frames.append((round(t,2),fp))
+    if not frames: raise RuntimeError("ဗီဒီယိုမှ ရုပ်ကွက်ပုံများ မထုတ်နိုင်ပါ")
+    return frames
 
-def process_job(job_id, v, a, work):
+def gemini_match(audio,bounds,frames,api_key):
+    selected=[0.0]
+    headers={"Content-Type":"application/json"}
+    endpoint=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
+    for idx in range(1,len(bounds)-1):
+        start,end=bounds[idx],bounds[idx+1]
+        clip=audio.parent/f"speech_{idx:02d}.mp3"
+        run(["ffmpeg","-y","-ss",str(start),"-i",str(audio),"-t",str(max(0.2,end-start)),"-vn","-ac","1","-ar","16000","-b:a","48k",str(clip)],timeout=180)
+        parts=[{"text":"ဤအသံဖိုင်သည် မြန်မာဘာသာဖြင့် ဇာတ်ကြောင်းပြောသံဖြစ်သည်။ အောက်ပါဗီဒီယိုရုပ်ကွက်ပုံများထဲမှ အသံထဲတွင် ပြောထားသော အကြောင်းအရာနှင့် အဓိပ္ပာယ်အရ အကိုက်ညီဆုံး ရုပ်ကွက်ကို ရွေးပါ။ ပုံတစ်ပုံချင်းစီ၏ အချိန်ကို စာသားဖြင့် ဖော်ပြထားသည်။ ဇာတ်လမ်းအစဉ်လိုက်ကို ထိန်းပါ။ JSON သာပြန်ပါ: {\"best_timestamp\": number, \"confidence\": number, \"reason\": \"short Burmese reason\"}. Timestamp သည် ပေးထားသော candidate များထဲမှ တစ်ခုတည်းဖြစ်ရမည်."}]
+        with clip.open("rb") as f: audio_b64=base64.b64encode(f.read()).decode()
+        parts.append({"inline_data":{"mime_type":"audio/mpeg","data":audio_b64}})
+        for t,fp in frames:
+            parts.append({"text":f"ရုပ်ကွက်အချိန် {t:.2f} seconds"})
+            with fp.open("rb") as f: img=base64.b64encode(f.read()).decode()
+            parts.append({"inline_data":{"mime_type":"image/jpeg","data":img}})
+        payload={"contents":[{"role":"user","parts":parts}],"generationConfig":{"temperature":0.1,"responseMimeType":"application/json"}}
+        try:
+            response=requests.post(endpoint,headers=headers,json=payload,timeout=150)
+            if response.status_code!=200:
+                detail=response.text[:800]
+                raise RuntimeError(f"Gemini API ({response.status_code}): {detail}")
+            data=response.json()
+            raw=data["candidates"][0]["content"]["parts"][0]["text"]
+            result=json.loads(raw)
+            stamp=float(result.get("best_timestamp",bounds[idx]))
+            confidence=float(result.get("confidence",0.0))
+            choices=[t for t,_ in frames]
+            stamp=min(choices,key=lambda x:abs(x-stamp))
+            # Preserve narration order and reject low-confidence or backward jumps.
+            floor=selected[-1]+0.35
+            if confidence>=0.45 and stamp>=floor and stamp<max(0,frames[-1][0]):
+                selected.append(stamp)
+            else:
+                ideal=(bounds[idx]/bounds[-1])*frames[-1][0]
+                options=[t for t,_ in frames if t>=floor]
+                selected.append(min(options,key=lambda x:abs(x-ideal)) if options else floor)
+        except Exception:
+            raise
+        finally:
+            try: clip.unlink()
+            except OSError: pass
+        with LOCK:
+            # Progress is updated by caller through shared job context.
+            pass
+    selected.append(bounds[-1] if bounds[-1] <= frames[-1][0] else max(frames[-1][0]+0.5, bounds[-1]))
+    return selected
+
+def render_synced(audio,video,out,vd,ad,bounds,mapped):
+    # Ensure strictly increasing anchors and keep all intervals within the video.
+    anchors=[0.0]
+    for x in mapped[1:-1]:
+        anchors.append(max(anchors[-1]+0.35,min(vd-0.35,float(x))))
+    anchors.append(vd)
+    graph=[]; labels=[]
+    for i in range(len(bounds)-1):
+        src_d=bounds[i+1]-bounds[i]
+        dst_d=anchors[i+1]-anchors[i]
+        rate=max(0.65,min(1.5,src_d/max(dst_d,0.1)))
+        label=f"a{i}"
+        graph.append(f"[1:a]atrim=start={bounds[i]:.3f}:end={bounds[i+1]:.3f},asetpts=PTS-STARTPTS,atempo={rate:.5f},apad,atrim=duration={dst_d:.3f},adelay={int(anchors[i]*1000)}|{int(anchors[i]*1000)}[{label}]")
+        labels.append(f"[{label}]")
+    graph.append("".join(labels)+f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,atrim=duration={vd:.3f}[aout]")
+    run(["ffmpeg","-y","-i",str(video),"-i",str(audio),"-filter_complex",";".join(graph),"-map","0:v:0","-map","[aout]","-vf","scale='min(1920,iw)':-2","-c:v","libx264","-preset","veryfast","-crf","24","-c:a","aac","-b:a","160k","-movflags","+faststart","-t",f"{vd:.3f}",str(out)],timeout=7200)
+    return {"matching":"Gemini multimodal semantic scene matching","scene_candidates":len(mapped)-1,"speech_segments":len(bounds)-1,"matched_scene_times":mapped,"video_seconds":round(vd,2),"narration_seconds":round(ad,2),"note":"Gemini compares each Burmese narration audio segment with sampled scene images. Matches are constrained to preserve narration order; speed fitting remains bounded."}
+
+def process_job(job_id,v,a,work,api_key):
     try:
-        with LOCK: JOBS[job_id] = {"status":"analyzing","progress":15,"message":"ရုပ်ကွက်ဖြတ်တောက်မှုနှင့် အသံနားချိန်များကို စစ်ဆေးနေသည်"}
-        vd, ad = duration(v), duration(a)
-        if vd <= 0 or ad <= 0: raise RuntimeError("Media duration is invalid")
-        with LOCK: JOBS[job_id] = {"status":"rendering","progress":45,"message":"Scene timing နှင့် narration အသံကို ချိန်ညှိနေသည်"}
-        out = OUT / f"{job_id}.mp4"
-        meta = fit_to_scenes(a,v,out,vd,ad)
-        with LOCK: JOBS[job_id] = {"status":"complete","progress":100,"message":"MP4 ပြီးပါပြီ","metadata":meta}
+        with LOCK: JOBS[job_id]={"status":"analyzing","progress":12,"message":"ဗီဒီယိုရုပ်ကွက်များနှင့် မြန်မာအသံအပိုင်းများကို ခွဲနေသည်"}
+        vd,ad=duration(v),duration(a)
+        if vd<=0 or ad<=0: raise RuntimeError("Media duration is invalid")
+        cuts=scene_cuts(v)
+        frames=extract_candidates(v,cuts,work,vd)
+        bounds=speech_boundaries(a,ad)
+        with LOCK: JOBS[job_id]={"status":"matching","progress":28,"message":"Gemini AI က မြန်မာအသံအဓိပ္ပာယ်နှင့် ရုပ်ကွက်များကို တိုက်ဆိုင်စစ်ဆေးနေသည်"}
+        mapped=gemini_match(a,bounds,frames,api_key)
+        with LOCK: JOBS[job_id]={"status":"rendering","progress":75,"message":"AI ရွေးချယ်ထားသော ရုပ်ကွက်အချိန်များနှင့် အသံအမြန်နှုန်းကို ညှိနေသည်"}
+        out=OUT/f"{job_id}.mp4"
+        meta=render_synced(a,v,out,vd,ad,bounds,mapped)
+        with LOCK: JOBS[job_id]={"status":"complete","progress":100,"message":"AI Scene Matching ဖြင့် MP4 ပြီးပါပြီ","metadata":meta}
     except Exception as e:
-        with LOCK: JOBS[job_id] = {"status":"failed","progress":0,"message":str(e)[-1200:]}
-    finally:
-        shutil.rmtree(work,ignore_errors=True)
+        with LOCK: JOBS[job_id]={"status":"failed","progress":0,"message":str(e)[-1200:]}
+    finally: shutil.rmtree(work,ignore_errors=True)
 
 @app.get("/")
 def root():
-    return {"ok":True,"service":"ZP Recap Studio Engine","features":["scene cut detection","speech pause segmentation","pause-to-cut alignment","automatic speech speed fit","mp4 export"]}
+    return {"ok":True,"service":"ZP Recap Studio Engine","features":["Gemini Burmese audio understanding","visual scene semantic matching","ordered scene alignment","automatic narration speed fitting","mp4 export"],"model":GEMINI_MODEL}
 
 @app.get("/health")
 def health(): return {"ok":True}
 
 @app.post("/process")
-async def process(background_tasks: BackgroundTasks, video: UploadFile=File(...), narration: UploadFile=File(...)):
+async def process(background_tasks:BackgroundTasks,video:UploadFile=File(...),narration:UploadFile=File(...),gemini_api_key:str=Form(...)):
+    if not gemini_api_key.strip(): raise HTTPException(400,"Gemini API Key လိုအပ်ပါသည်")
     vid_ext=Path(video.filename or "movie.mp4").suffix.lower()
     aud_ext=Path(narration.filename or "voice.mp3").suffix.lower()
     if vid_ext not in {".mp4",".mov",".mkv",".webm",".m4v"}: raise HTTPException(400,"Unsupported video format")
     if aud_ext not in {".mp3",".wav",".m4a",".aac",".ogg",".flac"}: raise HTTPException(400,"Unsupported narration format")
-    # Clear previous generated MP4s only when a new upload starts.
     for old in OUT.glob("*.mp4"):
         try: old.unlink()
         except OSError: pass
@@ -115,7 +165,7 @@ async def process(background_tasks: BackgroundTasks, video: UploadFile=File(...)
         shutil.rmtree(work,ignore_errors=True); raise
     job_id=uuid.uuid4().hex
     with LOCK: JOBS[job_id]={"status":"queued","progress":5,"message":"ဖိုင်လက်ခံပြီးပါပြီ"}
-    background_tasks.add_task(process_job,job_id,v,a,work)
+    background_tasks.add_task(process_job,job_id,v,a,work,gemini_api_key.strip())
     return {"job_id":job_id,"status":"queued"}
 
 @app.get("/status/{job_id}")
@@ -130,4 +180,4 @@ def download(job_id:str):
     if not item or item.get("status")!="complete": raise HTTPException(409,"Output is not ready")
     path=OUT/f"{job_id}.mp4"
     if not path.exists(): raise HTTPException(404,"Output file expired")
-    return FileResponse(path,media_type="video/mp4",filename="ZP-Recap-Synced.mp4")
+    return FileResponse(path,media_type="video/mp4",filename="ZP-Recap-AI-Synced.mp4")
