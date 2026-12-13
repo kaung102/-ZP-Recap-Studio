@@ -33,7 +33,11 @@ def speech_boundaries(path,total):
     ends=[float(x) for x in re.findall(r"silence_end: ([0-9.]+)",p.stderr)]
     pauses=[(s+e)/2 for s,e in zip(starts,ends) if e-s>=0.45]
     points=sorted(set(round(x,3) for x in ([0.0]+[x for x in pauses if 0.25<x<total-0.25]+[total])))
-    if len(points)>21:
+    if len(points)<=2:
+        # Narration may have no long silences; divide it into ordered semantic windows.
+        segments=min(20,max(4,int(total/8)))
+        points=[round(total*i/segments,3) for i in range(segments+1)]
+    elif len(points)>21:
         stride=(len(points)-1)/20
         points=[points[round(i*stride)] for i in range(21)]
     return points
