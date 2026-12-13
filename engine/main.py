@@ -216,7 +216,7 @@ def assemblyai_transcribe(audio_path, api_key):
         if data.get("status")=="error": raise RuntimeError("AssemblyAI: "+str(data.get("error") or "transcription failed"))
     raise RuntimeError("AssemblyAI transcription အချိန်ကျော်သွားပါသည်")
 
-def _text_chunks(text, limit=9000):
+def _text_chunks(text, limit=5000):
     chunks=[]; current=""
     for sentence in re.split(r"(?<=[。！？!?；;])", text):
         if len(current)+len(sentence)>limit and current:
@@ -263,7 +263,7 @@ def synthesize_edge_tts(text, voice, output_path):
             pieces.append(part)
         listing=output_path.parent/"tts_concat.txt"
         listing.write_text("".join(f"file '{p.name}'\n" for p in pieces),encoding="utf-8")
-        run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(listing),"-c","copy",str(output_path)],timeout=1800)
+        run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(listing),"-c:a","libmp3lame","-q:a","3",str(output_path)],timeout=1800)
     asyncio.run(make())
 
 def prepare_job(job_id, video_path, work, assembly_key, gemini_key):
