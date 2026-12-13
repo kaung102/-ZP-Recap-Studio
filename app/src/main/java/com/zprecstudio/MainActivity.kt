@@ -84,7 +84,7 @@ class MainActivity : Activity() {
         serverInput = EditText(this).apply {
             setSingleLine(true)
             textSize = 14f
-            setText("https://zp-recap-engine.onrender.com")
+            setText("https://zp-recap-api.onrender.com")
             hint = "https://your-server.onrender.com"
         }
         root.addView(serverInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -123,33 +123,63 @@ class MainActivity : Activity() {
                 val conn = (URL("$base/process").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 30000
-                    readTimeout = 7200000
+                    readTimeout = 180000
                     doOutput = true
                     setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                     setChunkedStreamingMode(1024 * 1024)
                 }
                 conn.outputStream.use { out ->
                     fun field(name: String, filename: String, mime: String, uri: Uri) {
-                        out.write("--$boundary\r\n".toByteArray())
-                        out.write("Content-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\n".toByteArray())
-                        out.write("Content-Type: $mime\r\n\r\n".toByteArray())
+                        out.write("--$boundary\\r\\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\\"$name\\"; filename=\\"$filename\\"\\r\\n".toByteArray())
+                        out.write("Content-Type: $mime\\r\\n\\r\\n".toByteArray())
                         contentResolver.openInputStream(uri)?.use { input -> input.copyTo(out, 1024 * 1024) }
                             ?: throw IllegalStateException("ဖိုင်ဖတ်မရပါ")
-                        out.write("\r\n".toByteArray())
+                        out.write("\\r\\n".toByteArray())
                     }
                     field("video", "movie.mp4", "video/mp4", video)
                     field("narration", "narration.mp3", "audio/mpeg", audio)
-                    out.write("--$boundary--\r\n".toByteArray())
+                    out.write("--$boundary--\\r\\n".toByteArray())
                     out.flush()
                 }
                 val code = conn.responseCode
-                if (code !in 200..299) {
-                    val message = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
-                    throw IllegalStateException(message.take(700))
-                }
-                val file = File(cacheDir, "zp-recap-result.mp4")
-                conn.inputStream.use { input -> file.outputStream().use { input.copyTo(it, 1024 * 1024) } }
+                val responseText = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() }
+                    else conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
                 conn.disconnect()
+                if (code !in 200..299) throw IllegalStateException(responseText.take(700))
+                val jobId = org.json.JSONObject(responseText).getString("job_id")
+                var completed = false
+                var attempts = 0
+                while (!completed && attempts < 1800) {
+                    Thread.sleep(3000)
+                    attempts++
+                    val poll = (URL("$base/status/$jobId").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15000
+                        readTimeout = 30000
+                    }
+                    val pollCode = poll.responseCode
+                    val pollText = if (pollCode in 200..299) poll.inputStream.bufferedReader().use { it.readText() }
+                        else poll.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $pollCode"
+                    poll.disconnect()
+                    if (pollCode !in 200..299) throw IllegalStateException(pollText.take(500))
+                    val data = org.json.JSONObject(pollText)
+                    val phase = data.optString("status")
+                    val percent = data.optInt("progress", 0)
+                    val message = data.optString("message", "လုပ်ဆောင်နေသည်")
+                    runOnUiThread { status.text = "$message ($percent%)" }
+                    if (phase == "failed") throw IllegalStateException(message)
+                    if (phase == "complete") completed = true
+                }
+                if (!completed) throw IllegalStateException("လုပ်ငန်းစဉ်အချိန်ကျော်သွားပါသည်")
+                runOnUiThread { status.text = "MP4 ကို download လုပ်နေသည်…" }
+                val dl = (URL("$base/download/$jobId").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 7200000
+                }
+                if (dl.responseCode !in 200..299) throw IllegalStateException(dl.errorStream?.bufferedReader()?.use { it.readText() } ?: "Download failed")
+                val file = File(cacheDir, "zp-recap-result.mp4")
+                dl.inputStream.use { input -> file.outputStream().use { input.copyTo(it, 1024 * 1024) } }
+                dl.disconnect()
                 resultFile = file
                 runOnUiThread {
                     progress.visibility = ProgressBar.GONE
