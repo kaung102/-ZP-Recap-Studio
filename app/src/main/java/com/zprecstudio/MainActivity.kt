@@ -152,17 +152,17 @@ class MainActivity : ComponentActivity() {
                 }
                 conn.outputStream.use { out ->
                     fun textField(name: String, value: String) {
-                        out.write("--$boundary\\r\\n".toByteArray())
-                        out.write("Content-Disposition: form-data; name=\"$name\"\\r\\n\\r\\n".toByteArray())
-                        out.write(value.toByteArray(Charsets.UTF_8)); out.write("\\r\\n".toByteArray())
+                        out.write("--$boundary\r\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\"$name\"\r\n\r\n".toByteArray())
+                        out.write(value.toByteArray(Charsets.UTF_8)); out.write("\r\n".toByteArray())
                     }
                     textField("assemblyai_api_key", assemblyKey)
                     textField("gemini_api_key", geminiKey)
-                    out.write("--$boundary\\r\\n".toByteArray())
-                    out.write("Content-Disposition: form-data; name=\"video\"; filename=\"movie.mp4\"\\r\\n".toByteArray())
-                    out.write("Content-Type: video/mp4\\r\\n\\r\\n".toByteArray())
+                    out.write("--$boundary\r\n".toByteArray())
+                    out.write("Content-Disposition: form-data; name=\"video\"; filename=\"movie.mp4\"\r\n".toByteArray())
+                    out.write("Content-Type: video/mp4\r\n\r\n".toByteArray())
                     contentResolver.openInputStream(video)?.use { it.copyTo(out, 1024 * 1024) } ?: error("ဗီဒီယိုဖိုင်ဖတ်မရပါ")
-                    out.write("\\r\\n--$boundary--\\r\\n".toByteArray()); out.flush()
+                    out.write("\r\n--$boundary--\r\n".toByteArray()); out.flush()
                 }
                 val code = conn.responseCode
                 val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
