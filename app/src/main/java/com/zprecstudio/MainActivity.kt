@@ -7,30 +7,61 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.setPadding
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private var videoUri: Uri? = null
     private var narrationUri: Uri? = null
+    private var resultFile: File? = null
     private lateinit var videoStatus: TextView
     private lateinit var audioStatus: TextView
+    private lateinit var status: TextView
+    private lateinit var serverInput: EditText
+    private lateinit var runButton: Button
+    private lateinit var progress: ProgressBar
 
     private val pickVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
             videoUri = uri
             videoStatus.text = "ဗီဒီယို ရွေးပြီးပါပြီ"
+            resultFile?.delete()
+            resultFile = null
         }
     }
     private val pickAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
             narrationUri = uri
             audioStatus.text = "မြန်မာဇာတ်ကြောင်းအသံ ရွေးပြီးပါပြီ"
+        }
+    }
+    private val saveOutput = registerForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
+        if (uri != null) {
+            val file = resultFile
+            if (file == null || !file.exists()) {
+                Toast.makeText(this, "Output ဖိုင် မတွေ့ပါ", Toast.LENGTH_LONG).show()
+            } else {
+                thread {
+                    try {
+                        contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                        runOnUiThread { status.text = "MP4 သိမ်းဆည်းပြီးပါပြီ။ နောက်ဗီဒီယိုအသစ်ရွေးမှ ယခင် output ကို ဖယ်ရှားပါမည်။" }
+                    } catch (e: Exception) {
+                        runOnUiThread { status.text = "သိမ်းမရပါ: ${e.message}" }
+                    }
+                }
+            }
         }
     }
 
@@ -42,41 +73,105 @@ class MainActivity : Activity() {
             gravity = Gravity.TOP
             setBackgroundColor(0xFFF7F5F0.toInt())
         }
-        fun title(text: String, size: Float) = TextView(this).apply {
+        fun label(text: String, size: Float) = TextView(this).apply {
             this.text = text
             textSize = size
             setTextColor(0xFF211D1A.toInt())
         }
-        root.addView(title("ZP Recap Studio", 27f))
-        root.addView(title("တရုတ်ဇာတ်ကား + မြန်မာဇာတ်ကြောင်းအသံ", 15f))
-        root.addView(title("ဗီဒီယိုနှင့် အသံဖိုင်ကို ရွေးချယ်ပါ။", 16f).apply {
-            setPadding(0, 28, 0, 12)
-        })
-        videoStatus = title("ဗီဒီယို မရွေးရသေးပါ", 14f)
-        audioStatus = title("အသံ မရွေးရသေးပါ", 14f)
-        fun addButton(label: String, action: () -> Unit) {
-            root.addView(Button(this).apply {
-                text = label
-                setOnClickListener { action() }
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = 12
-            })
+        root.addView(label("ZP Recap Studio", 27f))
+        root.addView(label("တရုတ်ဇာတ်ကား + မြန်မာဇာတ်ကြောင်းအသံ", 15f))
+        root.addView(label("Server HTTPS လိပ်စာ", 14f).apply { setPadding(0, 24, 0, 6) })
+        serverInput = EditText(this).apply {
+            setSingleLine(true)
+            textSize = 14f
+            setText("https://zp-recap-engine.onrender.com")
+            hint = "https://your-server.onrender.com"
         }
+        root.addView(serverInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(label("ဗီဒီယိုနှင့် အသံဖိုင်ကို ရွေးချယ်ပါ။", 16f).apply { setPadding(0, 20, 0, 10) })
+        videoStatus = label("ဗီဒီယို မရွေးရသေးပါ", 14f)
+        audioStatus = label("အသံ မရွေးရသေးပါ", 14f)
         root.addView(videoStatus)
-        addButton("ဗီဒီယိုရွေးရန် (MP4)") { pickVideo.launch(arrayOf("video/*")) }
-        root.addView(audioStatus.apply { setPadding(0, 18, 0, 0) })
-        addButton("မြန်မာအသံရွေးရန် (MP3 / WAV)") { pickAudio.launch(arrayOf("audio/*")) }
-        addButton("Sync လုပ်ရန်") {
-            val missing = when {
-                videoUri == null -> "ဗီဒီယိုဖိုင်ကို အရင်ရွေးပါ"
-                narrationUri == null -> "မြန်မာအသံဖိုင်ကို အရင်ရွေးပါ"
-                else -> "ဖိုင်နှစ်ခုလုံး ရွေးပြီးပါပြီ။ Scene matching နှင့် MP4 export engine ကို နောက်အဆင့်တွင် ချိတ်ဆက်ရပါမည်။"
-            }
-            Toast.makeText(this, missing, Toast.LENGTH_LONG).show()
+        fun addButton(text: String, action: () -> Unit): Button {
+            val b = Button(this).apply { this.text = text; setOnClickListener { action() } }
+            root.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 8 })
+            return b
         }
-        root.addView(title("မှတ်ချက် — ဤ build သည် ဖိုင်ရွေးချယ်နိုင်သော အခြေခံ APK ဖြစ်သည်။ အလိုအလျောက် scene matching၊ အသံအမြန်နှုန်းညှိခြင်းနှင့် MP4 export မပါသေးပါ။", 13f).apply {
-            setPadding(0, 28, 0, 0)
-        })
+        addButton("ဗီဒီယိုရွေးရန် (MP4 / MOV / MKV)") { pickVideo.launch(arrayOf("video/*")) }
+        root.addView(audioStatus.apply { setPadding(0, 14, 0, 0) })
+        addButton("မြန်မာအသံရွေးရန် (MP3 / WAV)") { pickAudio.launch(arrayOf("audio/*")) }
+        runButton = addButton("အလိုအလျောက် Sync + MP4 ထုတ်ရန်") { startProcessing() }
+        progress = ProgressBar(this).apply { isIndeterminate = true; visibility = ProgressBar.GONE }
+        root.addView(progress)
+        status = label("အဆင်သင့်ဖြစ်ပါပြီ။ ဖိုင်နှစ်ခုရွေးပြီး Sync ကိုနှိပ်ပါ။", 13f).apply { setPadding(0, 16, 0, 0) }
+        root.addView(status)
+        root.addView(label("လုပ်ဆောင်ချက်: Scene cut စစ်ဆေးခြင်း၊ narration အရှည်တွက်ခြင်း၊ အသံအမြန်နှုန်းကို ကန့်သတ်ချက်အတွင်း အလိုအလျောက်ညှိခြင်း၊ MP4 ထုတ်ခြင်း။ စာကြောင်းအဓိပ္ပာယ်အလိုက် scene ကို AI ဖြင့်ရွေးချယ်သည့် semantic matching မပါသေးပါ။", 12f).apply { setPadding(0, 24, 0, 0) })
         setContentView(root)
+    }
+
+    private fun startProcessing() {
+        val video = videoUri ?: run { Toast.makeText(this, "ဗီဒီယိုဖိုင်ကို အရင်ရွေးပါ", Toast.LENGTH_LONG).show(); return }
+        val audio = narrationUri ?: run { Toast.makeText(this, "မြန်မာအသံဖိုင်ကို အရင်ရွေးပါ", Toast.LENGTH_LONG).show(); return }
+        val base = serverInput.text.toString().trim().trimEnd('/')
+        if (!base.startsWith("https://")) { status.text = "HTTPS server လိပ်စာ မှန်ကန်စွာထည့်ပါ"; return }
+        runButton.isEnabled = false
+        progress.visibility = ProgressBar.VISIBLE
+        status.text = "ဗီဒီယိုနဲ့ အသံကို server သို့ ပို့နေသည်…"
+        thread {
+            try {
+                val boundary = "----ZP" + UUID.randomUUID().toString().replace("-", "")
+                val conn = (URL("$base/process").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 30000
+                    readTimeout = 7200000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setChunkedStreamingMode(1024 * 1024)
+                }
+                conn.outputStream.use { out ->
+                    fun field(name: String, filename: String, mime: String, uri: Uri) {
+                        out.write("--$boundary\r\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\n".toByteArray())
+                        out.write("Content-Type: $mime\r\n\r\n".toByteArray())
+                        contentResolver.openInputStream(uri)?.use { input -> input.copyTo(out, 1024 * 1024) }
+                            ?: throw IllegalStateException("ဖိုင်ဖတ်မရပါ")
+                        out.write("\r\n".toByteArray())
+                    }
+                    field("video", "movie.mp4", "video/mp4", video)
+                    field("narration", "narration.mp3", "audio/mpeg", audio)
+                    out.write("--$boundary--\r\n".toByteArray())
+                    out.flush()
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    val message = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
+                    throw IllegalStateException(message.take(700))
+                }
+                val file = File(cacheDir, "zp-recap-result.mp4")
+                conn.inputStream.use { input -> file.outputStream().use { input.copyTo(it, 1024 * 1024) } }
+                conn.disconnect()
+                resultFile = file
+                runOnUiThread {
+                    progress.visibility = ProgressBar.GONE
+                    runButton.isEnabled = true
+                    status.text = "MP4 ပြီးပါပြီ။ Save MP4 ကိုနှိပ်ပြီး ဖုန်းထဲသိမ်းပါ။"
+                    addSaveButton()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    progress.visibility = ProgressBar.GONE
+                    runButton.isEnabled = true
+                    status.text = "မအောင်မြင်ပါ: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun addSaveButton() {
+        val b = Button(this).apply {
+            text = "MP4 သိမ်းရန်"
+            setOnClickListener { saveOutput.launch("ZP-Recap-Synced.mp4") }
+        }
+        (status.parent as? LinearLayout)?.addView(b)
     }
 }
