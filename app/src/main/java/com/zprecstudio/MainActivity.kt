@@ -116,16 +116,13 @@ class MainActivity : ComponentActivity() {
             root.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 8 })
             return b
         }
-        addButton("ဗီဒီယိုရွေးရန် (MP4 / MOV / MKV)") { pickVideo.launch(arrayOf("video/*")) }
-        addButton("တရုတ်ဗီဒီယိုမှ မြန်မာဇာတ်ကြောင်းစာသား ပြုလုပ်ရန်") { prepareChineseVideo() }
-        root.addView(audioStatus.apply { setPadding(0, 14, 0, 0) })
-        addButton("မြန်မာအသံရွေးရန် (MP3 / WAV)") { pickAudio.launch(arrayOf("audio/*")) }
-        runButton = addButton("အလိုအလျောက် Sync + MP4 ထုတ်ရန်") { startProcessing() }
+        addButton("တရုတ်ဗီဒီယိုရွေးရန် (MP4 / MOV / MKV)") { pickVideo.launch(arrayOf("video/*")) }
+        runButton = addButton("တစ်ချက်နှိပ်ပြီး မြန်မာအသံ + Sync MP4 ထုတ်ရန်") { prepareChineseVideo() }
         progress = ProgressBar(this).apply { isIndeterminate = true; visibility = ProgressBar.GONE }
         root.addView(progress)
-        status = label("အဆင်သင့်ဖြစ်ပါပြီ။ ဖိုင်နှစ်ခုရွေးပြီး Sync ကိုနှိပ်ပါ။", 13f).apply { setPadding(0, 16, 0, 0) }
+        status = label("ဗီဒီယိုတစ်ခုရွေးပြီး API Key နှစ်ခုထည့်ကာ စတင်နိုင်ပါပြီ။", 13f).apply { setPadding(0, 16, 0, 0) }
         root.addView(status)
-        root.addView(label("AI က မြန်မာဇာတ်ကြောင်းအသံကို နားထောင်ပြီး ရုပ်ကွက်ပုံများနှင့် အဓိပ္ပာယ်အလိုက် ကိုက်ညှိမည်။ Gemini API Key လိုအပ်သည်။ Key ကို ဖုန်းထဲတွင် မသိမ်းဘဲ request အတွက်သာ ပို့မည်။", 12f).apply { setPadding(0, 24, 0, 0) })
+        root.addView(label("တရုတ်အသံစာသားပြောင်းခြင်း၊ မြန်မာဇာတ်ကြောင်းရေးခြင်း၊ မြန်မာအသံထုတ်ခြင်း၊ Scene Matching နှင့် MP4 Export ကို အလိုအလျောက်လုပ်ဆောင်မည်။ API Key များကို request အတွက်သာ ပို့မည်။", 12f).apply { setPadding(0, 24, 0, 0) })
         setContentView(root)
     }
 
@@ -190,19 +187,105 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     progress.visibility = ProgressBar.GONE
                     runButton.isEnabled = true
-                    status.text = "မြန်မာဇာတ်ကြောင်းစာသား ရရှိပါပြီ။ အသံထုတ်လုပ်မှုကို နောက်အဆင့်တွင် ချိတ်ဆက်မည်။"
+                    status.text = "ဇာတ်ကြောင်းစာသား ပြီးပါပြီ။ အသံနှင့် MP4 ကို ဆက်လက်ထုတ်နိုင်ပါပြီ။"
                     android.app.AlertDialog.Builder(this)
                         .setTitle("မြန်မာဇာတ်ကြောင်းစာသား")
                         .setMessage(script)
-                        .setPositiveButton("ပိတ်ရန်", null)
-                        .setNeutralButton("ကူးယူရန်") { _, _ ->
+                        .setPositiveButton("အသံထုတ် + MP4") { _, _ ->
+                            android.app.AlertDialog.Builder(this)
+                                .setTitle("မြန်မာ Narrator အသံရွေးပါ")
+                                .setItems(arrayOf("Thiha — အမျိုးသားအသံ", "Nilar — အမျိုးသမီးအသံ")) { _, which ->
+                                    val voice = if (which == 0) "my-MM-ThihaNeural" else "my-MM-NilarNeural"
+                                    finishRecap(jobId, script, voice)
+                                }.show()
+                        }
+                        .setNeutralButton("စာသားကူးရန်") { _, _ ->
                             val clip = getSystemService(android.content.ClipboardManager::class.java)
                             clip.setPrimaryClip(android.content.ClipData.newPlainText("ZP Recap Script", script))
                             Toast.makeText(this, "စာသားကူးယူပြီးပါပြီ", Toast.LENGTH_SHORT).show()
-                        }.show()
+                        }
+                        .setNegativeButton("နောက်မှ", null).show()
                 }
             } catch (e: Exception) {
                 runOnUiThread { status.text = "မအောင်မြင်ပါ: ${e.message}"; progress.visibility = ProgressBar.GONE; runButton.isEnabled = true }
+            }
+        }
+    }
+
+
+    private fun finishRecap(jobId: String, script: String, voice: String) {
+        val base = serverInput.text.toString().trim().trimEnd('/')
+        val geminiKey = geminiKeyInput.text.toString().trim()
+        runButton.isEnabled = false
+        progress.visibility = ProgressBar.VISIBLE
+        status.text = "မြန်မာအသံထုတ်လုပ်နေသည်…"
+        thread {
+            try {
+                val boundary = "----ZP" + UUID.randomUUID().toString().replace("-", "")
+                val conn = (URL("$base/finish").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; connectTimeout = 30000; readTimeout = 180000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                }
+                conn.outputStream.use { out ->
+                    fun field(name: String, value: String) {
+                        out.write("--$boundary\\r\\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\\"$name\\"\\r\\n\\r\\n".toByteArray())
+                        out.write(value.toByteArray(Charsets.UTF_8)); out.write("\\r\\n".toByteArray())
+                    }
+                    field("job_id", jobId)
+                    field("script", script)
+                    field("voice", voice)
+                    field("gemini_api_key", geminiKey)
+                    out.write("--$boundary--\\r\\n".toByteArray())
+                }
+                val code = conn.responseCode
+                val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() }
+                    else conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
+                conn.disconnect()
+                if (code !in 200..299) error(body.take(600))
+                var completed = false
+                var attempts = 0
+                while (!completed && attempts++ < 1800) {
+                    Thread.sleep(3000)
+                    val poll = (URL("$base/status/$jobId").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15000; readTimeout = 30000
+                    }
+                    val pc = poll.responseCode
+                    val pb = if (pc in 200..299) poll.inputStream.bufferedReader().use { it.readText() }
+                        else poll.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $pc"
+                    poll.disconnect()
+                    if (pc !in 200..299) error(pb.take(500))
+                    val data = org.json.JSONObject(pb)
+                    val phase = data.optString("status")
+                    val pct = data.optInt("progress", 0)
+                    val msg = data.optString("message", "လုပ်ဆောင်နေသည်")
+                    runOnUiThread { status.text = "$msg ($pct%)" }
+                    if (phase == "failed") error(msg)
+                    if (phase == "complete") completed = true
+                }
+                if (!completed) error("လုပ်ငန်းစဉ် အချိန်ကျော်သွားပါသည်")
+                runOnUiThread { status.text = "MP4 ကို ဖုန်းထဲသိမ်းရန် ပြင်ဆင်နေသည်…" }
+                val dl = (URL("$base/download/$jobId").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000; readTimeout = 7200000
+                }
+                if (dl.responseCode !in 200..299) error(dl.errorStream?.bufferedReader()?.use { it.readText() } ?: "Download failed")
+                val file = File(cacheDir, "zp-recap-result.mp4")
+                dl.inputStream.use { input -> file.outputStream().use { input.copyTo(it, 1024 * 1024) } }
+                dl.disconnect()
+                resultFile = file
+                runOnUiThread {
+                    progress.visibility = ProgressBar.GONE
+                    runButton.isEnabled = true
+                    status.text = "မြန်မာအသံ + AI Scene Matching + MP4 Export ပြီးပါပြီ။"
+                    addSaveButton()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    progress.visibility = ProgressBar.GONE
+                    runButton.isEnabled = true
+                    status.text = "မအောင်မြင်ပါ: ${e.message}"
+                }
             }
         }
     }
