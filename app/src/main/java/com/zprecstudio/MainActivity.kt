@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import android.text.InputType
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.setPadding
 import java.io.File
@@ -28,6 +29,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var audioStatus: TextView
     private lateinit var status: TextView
     private lateinit var serverInput: EditText
+    private lateinit var geminiKeyInput: EditText
     private lateinit var runButton: Button
     private lateinit var progress: ProgressBar
 
@@ -88,6 +90,14 @@ class MainActivity : ComponentActivity() {
             hint = "https://your-server.onrender.com"
         }
         root.addView(serverInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(label("Gemini API Key (AI အဓိပ္ပာယ်နားလည်ရန်)", 14f).apply { setPadding(0, 14, 0, 4) })
+        geminiKeyInput = EditText(this).apply {
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textSize = 14f
+            hint = "Gemini API Key ထည့်ပါ"
+        }
+        root.addView(geminiKeyInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(label("ဗီဒီယိုနှင့် အသံဖိုင်ကို ရွေးချယ်ပါ။", 16f).apply { setPadding(0, 20, 0, 10) })
         videoStatus = label("ဗီဒီယို မရွေးရသေးပါ", 14f)
         audioStatus = label("အသံ မရွေးရသေးပါ", 14f)
@@ -105,13 +115,15 @@ class MainActivity : ComponentActivity() {
         root.addView(progress)
         status = label("အဆင်သင့်ဖြစ်ပါပြီ။ ဖိုင်နှစ်ခုရွေးပြီး Sync ကိုနှိပ်ပါ။", 13f).apply { setPadding(0, 16, 0, 0) }
         root.addView(status)
-        root.addView(label("လုပ်ဆောင်ချက်: Scene cut စစ်ဆေးခြင်း၊ narration အရှည်တွက်ခြင်း၊ အသံအမြန်နှုန်းကို ကန့်သတ်ချက်အတွင်း အလိုအလျောက်ညှိခြင်း၊ MP4 ထုတ်ခြင်း။ စာကြောင်းအဓိပ္ပာယ်အလိုက် scene ကို AI ဖြင့်ရွေးချယ်သည့် semantic matching မပါသေးပါ။", 12f).apply { setPadding(0, 24, 0, 0) })
+        root.addView(label("AI က မြန်မာဇာတ်ကြောင်းအသံကို နားထောင်ပြီး ရုပ်ကွက်ပုံများနှင့် အဓိပ္ပာယ်အလိုက် ကိုက်ညှိမည်။ Gemini API Key လိုအပ်သည်။ Key ကို ဖုန်းထဲတွင် မသိမ်းဘဲ request အတွက်သာ ပို့မည်။", 12f).apply { setPadding(0, 24, 0, 0) })
         setContentView(root)
     }
 
     private fun startProcessing() {
         val video = videoUri ?: run { Toast.makeText(this, "ဗီဒီယိုဖိုင်ကို အရင်ရွေးပါ", Toast.LENGTH_LONG).show(); return }
         val audio = narrationUri ?: run { Toast.makeText(this, "မြန်မာအသံဖိုင်ကို အရင်ရွေးပါ", Toast.LENGTH_LONG).show(); return }
+        val apiKey = geminiKeyInput.text.toString().trim()
+        if (apiKey.isBlank()) { status.text = "Gemini API Key ထည့်ပါ"; return }
         val base = serverInput.text.toString().trim().trimEnd('/')
         if (!base.startsWith("https://")) { status.text = "HTTPS server လိပ်စာ မှန်ကန်စွာထည့်ပါ"; return }
         runButton.isEnabled = false
@@ -129,6 +141,10 @@ class MainActivity : ComponentActivity() {
                     setChunkedStreamingMode(1024 * 1024)
                 }
                 conn.outputStream.use { out ->
+                    out.write("--$boundary\r\n".toByteArray())
+                    out.write("Content-Disposition: form-data; name=\"gemini_api_key\"\r\n\r\n".toByteArray())
+                    out.write(apiKey.toByteArray(Charsets.UTF_8))
+                    out.write("\r\n".toByteArray())
                     fun field(name: String, filename: String, mime: String, uri: Uri) {
                         out.write("--$boundary\r\n".toByteArray())
                         out.write("Content-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\n".toByteArray())
