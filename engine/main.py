@@ -142,7 +142,7 @@ def process_job(job_id,v,a,work,api_key):
 
 @app.get("/")
 def root():
-    return {"ok":True,"service":"ZP Recap Studio Engine","features":["Gemini Burmese audio understanding","visual scene semantic matching","ordered scene alignment","automatic narration speed fitting","mp4 export"],"model":GEMINI_MODEL}
+    return {"ok":True,"service":"ZP Recap Studio Engine","features":["AssemblyAI Chinese speech transcription","Gemini Burmese recap rewriting","Microsoft Edge Burmese neural TTS","visual scene semantic matching","ordered scene alignment","automatic narration speed fitting","mp4 export"],"model":GEMINI_MODEL}
 
 @app.get("/health")
 def health(): return {"ok":True}
@@ -313,6 +313,12 @@ async def prepare(background_tasks:BackgroundTasks,video:UploadFile=File(...),as
     for old in list(OUT.glob("*.mp4"))+list(OUT.glob("*.txt")):
         try: old.unlink()
         except OSError: pass
+    with LOCK:
+        for old_id, old_job in list(JOBS.items()):
+            if old_job.get("status") in {"script_ready","complete","failed"}:
+                old_work=old_job.get("_work_dir")
+                if old_work: shutil.rmtree(old_work,ignore_errors=True)
+                JOBS.pop(old_id,None)
     job_id=uuid.uuid4().hex
     with LOCK: JOBS[job_id]={"status":"queued","progress":2,"message":"ဗီဒီယို လက်ခံပြီးပါပြီ"}
     background_tasks.add_task(prepare_job,job_id,v,work,assemblyai_api_key.strip(),gemini_api_key.strip())
