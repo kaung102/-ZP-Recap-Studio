@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var serverInput: EditText
     private lateinit var geminiKeyInput: EditText
+    private lateinit var assemblyKeyInput: EditText
     private lateinit var runButton: Button
     private lateinit var progress: ProgressBar
 
@@ -98,6 +99,14 @@ class MainActivity : ComponentActivity() {
             hint = "Gemini API Key ထည့်ပါ"
         }
         root.addView(geminiKeyInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(label("AssemblyAI API Key (တရုတ်အသံမှ စာသားပြောင်းရန်)", 14f).apply { setPadding(0, 14, 0, 4) })
+        assemblyKeyInput = EditText(this).apply {
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textSize = 14f
+            hint = "AssemblyAI API Key ထည့်ပါ"
+        }
+        root.addView(assemblyKeyInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(label("ဗီဒီယိုနှင့် အသံဖိုင်ကို ရွေးချယ်ပါ။", 16f).apply { setPadding(0, 20, 0, 10) })
         videoStatus = label("ဗီဒီယို မရွေးရသေးပါ", 14f)
         audioStatus = label("အသံ မရွေးရသေးပါ", 14f)
@@ -108,6 +117,7 @@ class MainActivity : ComponentActivity() {
             return b
         }
         addButton("ဗီဒီယိုရွေးရန် (MP4 / MOV / MKV)") { pickVideo.launch(arrayOf("video/*")) }
+        addButton("တရုတ်ဗီဒီယိုမှ မြန်မာဇာတ်ကြောင်းစာသား ပြုလုပ်ရန်") { prepareChineseVideo() }
         root.addView(audioStatus.apply { setPadding(0, 14, 0, 0) })
         addButton("မြန်မာအသံရွေးရန် (MP3 / WAV)") { pickAudio.launch(arrayOf("audio/*")) }
         runButton = addButton("အလိုအလျောက် Sync + MP4 ထုတ်ရန်") { startProcessing() }
@@ -117,6 +127,84 @@ class MainActivity : ComponentActivity() {
         root.addView(status)
         root.addView(label("AI က မြန်မာဇာတ်ကြောင်းအသံကို နားထောင်ပြီး ရုပ်ကွက်ပုံများနှင့် အဓိပ္ပာယ်အလိုက် ကိုက်ညှိမည်။ Gemini API Key လိုအပ်သည်။ Key ကို ဖုန်းထဲတွင် မသိမ်းဘဲ request အတွက်သာ ပို့မည်။", 12f).apply { setPadding(0, 24, 0, 0) })
         setContentView(root)
+    }
+
+
+    private fun prepareChineseVideo() {
+        val video = videoUri ?: run { Toast.makeText(this, "ဗီဒီယိုဖိုင်ကို အရင်ရွေးပါ", Toast.LENGTH_LONG).show(); return }
+        val assemblyKey = assemblyKeyInput.text.toString().trim()
+        val geminiKey = geminiKeyInput.text.toString().trim()
+        if (assemblyKey.isBlank()) { status.text = "AssemblyAI API Key ထည့်ပါ"; return }
+        if (geminiKey.isBlank()) { status.text = "Gemini API Key ထည့်ပါ"; return }
+        val base = serverInput.text.toString().trim().trimEnd('/')
+        if (!base.startsWith("https://")) { status.text = "HTTPS server လိပ်စာ မှန်ကန်စွာထည့်ပါ"; return }
+        runButton.isEnabled = false
+        progress.visibility = ProgressBar.VISIBLE
+        status.text = "ဗီဒီယိုတင်နေသည်…"
+        thread {
+            try {
+                val boundary = "----ZP" + UUID.randomUUID().toString().replace("-", "")
+                val conn = (URL("$base/prepare").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; connectTimeout = 30000; readTimeout = 180000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setChunkedStreamingMode(1024 * 1024)
+                }
+                conn.outputStream.use { out ->
+                    fun textField(name: String, value: String) {
+                        out.write("--$boundary\\r\\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\"$name\"\\r\\n\\r\\n".toByteArray())
+                        out.write(value.toByteArray(Charsets.UTF_8)); out.write("\\r\\n".toByteArray())
+                    }
+                    textField("assemblyai_api_key", assemblyKey)
+                    textField("gemini_api_key", geminiKey)
+                    out.write("--$boundary\\r\\n".toByteArray())
+                    out.write("Content-Disposition: form-data; name=\"video\"; filename=\"movie.mp4\"\\r\\n".toByteArray())
+                    out.write("Content-Type: video/mp4\\r\\n\\r\\n".toByteArray())
+                    contentResolver.openInputStream(video)?.use { it.copyTo(out, 1024 * 1024) } ?: error("ဗီဒီယိုဖိုင်ဖတ်မရပါ")
+                    out.write("\\r\\n--$boundary--\\r\\n".toByteArray()); out.flush()
+                }
+                val code = conn.responseCode
+                val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
+                conn.disconnect()
+                if (code !in 200..299) error(body.take(500))
+                val jobId = org.json.JSONObject(body).getString("job_id")
+                var finalScript: String? = null
+                var tries = 0
+                while (tries++ < 1800) {
+                    Thread.sleep(3000)
+                    val poll = (URL("$base/status/$jobId").openConnection() as HttpURLConnection).apply { connectTimeout = 15000; readTimeout = 30000 }
+                    val pc = poll.responseCode
+                    val pb = if (pc in 200..299) poll.inputStream.bufferedReader().use { it.readText() } else poll.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $pc"
+                    poll.disconnect()
+                    if (pc !in 200..299) error(pb.take(400))
+                    val data = org.json.JSONObject(pb)
+                    val phase = data.optString("status")
+                    val msg = data.optString("message", "လုပ်ဆောင်နေသည်")
+                    val pct = data.optInt("progress", 0)
+                    runOnUiThread { status.text = "$msg ($pct%)" }
+                    if (phase == "failed") error(msg)
+                    if (phase == "script_ready") { finalScript = data.optString("script"); break }
+                }
+                val script = finalScript ?: error("လုပ်ငန်းစဉ် အချိန်ကျော်သွားပါသည်")
+                runOnUiThread {
+                    progress.visibility = ProgressBar.GONE
+                    runButton.isEnabled = true
+                    status.text = "မြန်မာဇာတ်ကြောင်းစာသား ရရှိပါပြီ။ အသံထုတ်လုပ်မှုကို နောက်အဆင့်တွင် ချိတ်ဆက်မည်။"
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("မြန်မာဇာတ်ကြောင်းစာသား")
+                        .setMessage(script)
+                        .setPositiveButton("ပိတ်ရန်", null)
+                        .setNeutralButton("ကူးယူရန်") { _, _ ->
+                            val clip = getSystemService(android.content.ClipboardManager::class.java)
+                            clip.setPrimaryClip(android.content.ClipData.newPlainText("ZP Recap Script", script))
+                            Toast.makeText(this, "စာသားကူးယူပြီးပါပြီ", Toast.LENGTH_SHORT).show()
+                        }.show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "မအောင်မြင်ပါ: ${e.message}"; progress.visibility = ProgressBar.GONE; runButton.isEnabled = true }
+            }
+        }
     }
 
     private fun startProcessing() {
