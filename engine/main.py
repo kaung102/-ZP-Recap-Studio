@@ -258,7 +258,7 @@ def synthesize_edge_tts(text, voice, output_path):
             if not part.exists() or part.stat().st_size<100: raise RuntimeError("TTS audio မရရှိပါ")
             pieces.append(part)
         listing=output_path.parent/"tts_concat.txt"
-        listing.write_text("".join(f"file '{p.name}'\\n" for p in pieces),encoding="utf-8")
+        listing.write_text("".join(f"file '{p.name}'\n" for p in pieces),encoding="utf-8")
         run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(listing),"-c","copy",str(output_path)],timeout=1800)
     asyncio.run(make())
 
