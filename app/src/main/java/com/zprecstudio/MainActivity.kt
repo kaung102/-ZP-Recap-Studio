@@ -1,6 +1,6 @@
 package com.zprecstudio
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -20,7 +20,7 @@ import java.net.URL
 import java.util.UUID
 import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private var videoUri: Uri? = null
     private var narrationUri: Uri? = null
     private var resultFile: File? = null
@@ -130,16 +130,16 @@ class MainActivity : Activity() {
                 }
                 conn.outputStream.use { out ->
                     fun field(name: String, filename: String, mime: String, uri: Uri) {
-                        out.write("--$boundary\\r\\n".toByteArray())
-                        out.write("Content-Disposition: form-data; name=\\"$name\\"; filename=\\"$filename\\"\\r\\n".toByteArray())
-                        out.write("Content-Type: $mime\\r\\n\\r\\n".toByteArray())
+                        out.write("--$boundary\r\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\n".toByteArray())
+                        out.write("Content-Type: $mime\r\n\r\n".toByteArray())
                         contentResolver.openInputStream(uri)?.use { input -> input.copyTo(out, 1024 * 1024) }
                             ?: throw IllegalStateException("ဖိုင်ဖတ်မရပါ")
-                        out.write("\\r\\n".toByteArray())
+                        out.write("\r\n".toByteArray())
                     }
                     field("video", "movie.mp4", "video/mp4", video)
                     field("narration", "narration.mp3", "audio/mpeg", audio)
-                    out.write("--$boundary--\\r\\n".toByteArray())
+                    out.write("--$boundary--\r\n".toByteArray())
                     out.flush()
                 }
                 val code = conn.responseCode
