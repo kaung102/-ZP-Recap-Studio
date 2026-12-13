@@ -180,3 +180,67 @@ def download(job_id:str):
     path=OUT/f"{job_id}.mp4"
     if not path.exists(): raise HTTPException(404,"Output file expired")
     return FileResponse(path,media_type="video/mp4",filename="ZP-Recap-AI-Synced.mp4")
+
+
+def assemblyai_transcribe(audio_path, api_key):
+    headers={"authorization":api_key}
+    with audio_path.open("rb") as stream:
+        up=requests.post("https://api.assemblyai.com/v2/upload",headers=headers,data=stream,timeout=(30,900))
+    if up.status_code not in (200,201): raise RuntimeError(f"AssemblyAI upload {up.status_code}: {up.text[:400]}")
+    payload={"audio_url":up.json()["upload_url"],"language_code":"zh","speech_models":["universal-2"]}
+    tr=requests.post("https://api.assemblyai.com/v2/transcript",headers={**headers,"content-type":"application/json"},json=payload,timeout=60)
+    if tr.status_code not in (200,201): raise RuntimeError(f"AssemblyAI transcript {tr.status_code}: {tr.text[:400]}")
+    tid=tr.json()["id"]; deadline=time.time()+max(900,duration(audio_path)*12)
+    while time.time()<deadline:
+        time.sleep(4)
+        poll=requests.get(f"https://api.assemblyai.com/v2/transcript/{tid}",headers=headers,timeout=45)
+        if poll.status_code!=200: raise RuntimeError(f"AssemblyAI status {poll.status_code}: {poll.text[:300]}")
+        data=poll.json()
+        if data.get("status")=="completed":
+            value=(data.get("text") or "").strip()
+            if not value: raise RuntimeError("တရုတ်အသံမှ စာသားမရရှိပါ")
+            return value
+        if data.get("status")=="error": raise RuntimeError("AssemblyAI: "+str(data.get("error") or "transcription failed"))
+    raise RuntimeError("AssemblyAI transcription အချိန်ကျော်သွားပါသည်")
+
+def rewrite_burmese_recap(chinese_text, api_key):
+    prompt="""သင်သည် professional movie recap script writer ဖြစ်သည်။ တရုတ် transcript ကို မြန်မာစကားပြောသဘာဝကျသော တတိယပုဂ္ဂိုလ် ဇာတ်ကြောင်းပြောသံအဖြစ် ပြန်ရေးပါ။ ဇာတ်လမ်းဖြစ်စဉ်၊ အကြောင်းရင်း၊ ဇာတ်ကောင်ဆက်နွယ်မှုနှင့် အစဉ်လိုက်ကို မပြောင်းပါနှင့်။ မူရင်းတွင်မပါသော အဖြစ်အပျက် မတီထွင်ပါနှင့်၊ အရေးကြီးသည့်အချက် မချန်ပါနှင့်။ dialogue role-play မလုပ်ပါနှင့်။ စာအုပ်ဆန်သော မြန်မာစာမဟုတ်ဘဲ လူပြောသလို သဘာဝကျစွာရေးပါ။ Hook ဖြင့်စပြီး တင်းမာမှုကို တဖြည်းဖြည်းတည်ဆောက်ပါ။ မရှင်းလင်းသည့်အချက်ကို ခန့်မှန်းမဖြည့်ပါနှင့်။ မြန်မာ narration သာပြန်ပါ။\n\nတရုတ် transcript:\n"""+chinese_text
+    endpoint=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    payload={"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0.25,"maxOutputTokens":8192}}
+    r=requests.post(endpoint,headers={"Content-Type":"application/json","x-goog-api-key":api_key},json=payload,timeout=240)
+    if r.status_code!=200: raise RuntimeError(f"Gemini rewrite {r.status_code}: {r.text[:500]}")
+    result="".join(p.get("text","") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
+    if not result: raise RuntimeError("Gemini မှ မြန်မာဇာတ်ကြောင်းစာသား မရပါ")
+    return result
+
+def prepare_job(job_id, video_path, work, assembly_key, gemini_key):
+    try:
+        with LOCK: JOBS[job_id]={"status":"extracting","progress":10,"message":"ဗီဒီယိုမှ တရုတ်အသံကို ထုတ်ယူနေသည်"}
+        audio=work/"source_audio.mp3"
+        run(["ffmpeg","-y","-i",str(video_path),"-vn","-ac","1","-ar","16000","-b:a","64k",str(audio)],timeout=3600)
+        with LOCK: JOBS[job_id]={"status":"transcribing","progress":25,"message":"AssemblyAI က တရုတ်အသံကို စာသားပြောင်းနေသည်"}
+        transcript=assemblyai_transcribe(audio,assembly_key)
+        with LOCK: JOBS[job_id]={"status":"rewriting","progress":65,"message":"Gemini က မြန်မာဇာတ်ကြောင်းရေးနေသည်"}
+        script=rewrite_burmese_recap(transcript,gemini_key)
+        (OUT/f"{job_id}.txt").write_text(script,encoding="utf-8")
+        with LOCK: JOBS[job_id]={"status":"script_ready","progress":100,"message":"မြန်မာဇာတ်ကြောင်းစာသား ပြီးပါပြီ","script":script,"transcript":transcript}
+    except Exception as e:
+        with LOCK: JOBS[job_id]={"status":"failed","progress":0,"message":str(e)[-1000:]}
+    finally: shutil.rmtree(work,ignore_errors=True)
+
+@app.post("/prepare")
+async def prepare(background_tasks:BackgroundTasks,video:UploadFile=File(...),assemblyai_api_key:str=Form(...),gemini_api_key:str=Form(...)):
+    if not assemblyai_api_key.strip(): raise HTTPException(400,"AssemblyAI API Key လိုအပ်ပါသည်")
+    if not gemini_api_key.strip(): raise HTTPException(400,"Gemini API Key လိုအပ်ပါသည်")
+    ext=Path(video.filename or "movie.mp4").suffix.lower()
+    if ext not in {".mp4",".mov",".mkv",".webm",".m4v"}: raise HTTPException(400,"Unsupported video format")
+    work=Path(tempfile.mkdtemp(prefix="prepare-",dir=INBOX)); v=work/("source"+ext)
+    try:
+        with v.open("wb") as f:
+            while chunk:=await video.read(1024*1024): f.write(chunk)
+    except Exception:
+        shutil.rmtree(work,ignore_errors=True); raise
+    job_id=uuid.uuid4().hex
+    with LOCK: JOBS[job_id]={"status":"queued","progress":2,"message":"ဗီဒီယို လက်ခံပြီးပါပြီ"}
+    background_tasks.add_task(prepare_job,job_id,v,work,assemblyai_api_key.strip(),gemini_api_key.strip())
+    return {"job_id":job_id,"status":"queued"}
