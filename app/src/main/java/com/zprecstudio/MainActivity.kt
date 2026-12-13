@@ -229,15 +229,15 @@ class MainActivity : ComponentActivity() {
                 }
                 conn.outputStream.use { out ->
                     fun field(name: String, value: String) {
-                        out.write("--$boundary\\r\\n".toByteArray())
-                        out.write("Content-Disposition: form-data; name=\\"$name\\"\\r\\n\\r\\n".toByteArray())
-                        out.write(value.toByteArray(Charsets.UTF_8)); out.write("\\r\\n".toByteArray())
+                        out.write("--$boundary\r\n".toByteArray())
+                        out.write("Content-Disposition: form-data; name=\"$name\"\r\n\r\n".toByteArray())
+                        out.write(value.toByteArray(Charsets.UTF_8)); out.write("\r\n".toByteArray())
                     }
                     field("job_id", jobId)
                     field("script", script)
                     field("voice", voice)
                     field("gemini_api_key", geminiKey)
-                    out.write("--$boundary--\\r\\n".toByteArray())
+                    out.write("--$boundary--\r\n".toByteArray())
                 }
                 val code = conn.responseCode
                 val body = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() }
