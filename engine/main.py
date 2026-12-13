@@ -4,7 +4,6 @@ from threading import Lock
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form
 from fastapi.responses import FileResponse
 import requests
-from PIL import Image, ImageDraw, ImageFont
 
 app = FastAPI(title="ZP Recap Studio Engine", version="2.0.0")
 ROOT = Path("/tmp/zp-recap")
@@ -56,8 +55,8 @@ def extract_candidates(video,cuts,work,vd):
 
 def gemini_match(audio,bounds,frames,api_key):
     selected=[0.0]
-    headers={"Content-Type":"application/json"}
-    endpoint=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
+    headers={"Content-Type":"application/json","x-goog-api-key":api_key}
+    endpoint=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     for idx in range(1,len(bounds)-1):
         start,end=bounds[idx],bounds[idx+1]
         clip=audio.parent/f"speech_{idx:02d}.mp3"
